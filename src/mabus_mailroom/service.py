@@ -181,8 +181,10 @@ class MultiGmail:
     def __init__(self, config: Config, clients: dict[str, GmailLike], limits: Limits = DEFAULT_LIMITS,
                  concurrency: int = 8, rate_limiter: RateLimiter | None = None, read_only: bool = False,
                  unavailable: dict[str, str] | None = None, calendars: dict[str, CalendarLike] | None = None,
-                 drives: dict[str, DriveLike] | None = None):
+                 drives: dict[str, DriveLike] | None = None, send_as: dict[str, str] | None = None):
         self.config = config
+        # alias -> From address (a "Send mail as" address of that Gmail account); unset means the account's own
+        self.send_as = send_as or {}
         self.calendars = calendars or {}
         self.drives = drives or {}
         self.unavailable = unavailable or {}
@@ -216,7 +218,7 @@ class MultiGmail:
     def list_accounts(self) -> list[dict]:
         self._rate.check()
         return [
-            {"alias": a.alias, "email": a.email, "mode": a.mode,
+            {"alias": a.alias, "email": self.send_as.get(a.alias) or a.email, "mode": a.mode,
              "can_draft": a.can_draft and not self.read_only,
              "can_send": a.can_send and not self.read_only}
             for a in sorted(self.config.accounts.values(), key=lambda a: a.alias)
@@ -316,8 +318,11 @@ class MultiGmail:
             raise ToolError(f"too many recipients ({len(recipients)}); the limit is {self.limits.max_recipients}")
         return recipients
 
-    async def _build(self, client: GmailLike, to, subject, body, cc, bcc, reply_to_message_id) -> tuple[str, str | None]:
+    async def _build(self, client: GmailLike, to, subject, body, cc, bcc, reply_to_message_id,
+                     alias: str) -> tuple[str, str | None]:
         msg = EmailMessage()
+        if alias in self.send_as:
+            msg["From"] = self.send_as[alias]
         msg["To"] = to
         if cc:
             msg["Cc"] = cc
@@ -367,7 +372,7 @@ class MultiGmail:
         acc = self._draft_account(account)
         self._validate_outgoing(to, subject, body, cc, bcc)
         client = self.clients[acc.alias]
-        raw, thread_id = await self._build(client, to, subject, body, cc, bcc, reply_to_message_id)
+        raw, thread_id = await self._build(client, to, subject, body, cc, bcc, reply_to_message_id, acc.alias)
         draft = await self._call(client.create_draft(raw, thread_id))
         return f"Draft created in account {acc.alias!r} (draft id {draft.get('id')}). It has NOT been sent."
 
@@ -380,7 +385,7 @@ class MultiGmail:
             _check_id(reply_to_message_id, "reply_to_message_id")
         preview = body if len(body) <= 1500 else body[:1500] + f"\n[... {len(body) - 1500} more characters]"
         lines = [
-            f"SEND a real email from {acc.email or acc.alias} (account '{acc.alias}')?",
+            f"SEND a real email from {self.send_as.get(acc.alias) or acc.email or acc.alias} (account '{acc.alias}')?",
             f"To: {to}",
             *([f"Cc: {cc}"] if cc else []),
             *([f"Bcc: {bcc}"] if bcc else []),
@@ -397,7 +402,7 @@ class MultiGmail:
         acc = self.send_account(account)
         recipients = self._validate_outgoing(to, subject, body, cc, bcc)
         client = self.clients[acc.alias]
-        raw, thread_id = await self._build(client, to, subject, body, cc, bcc, reply_to_message_id)
+        raw, thread_id = await self._build(client, to, subject, body, cc, bcc, reply_to_message_id, acc.alias)
         sent = await self._call(client.send_message(raw, thread_id))
         return (f"SENT from account {acc.alias!r} to {len(recipients)} recipient(s). "
                 f"Message id {sent.get('id')}, thread {sent.get('threadId')}.")
