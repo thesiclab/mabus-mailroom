@@ -210,3 +210,14 @@ async def test_send_draft_confirmation_over_protocol():
         res = await client.call_tool("send_draft", {"account": "work", "draft_id": "d9"})
     assert not res.is_error and fakes["work"].sent_drafts == ["d9"]
     assert "SEND existing draft d9" in seen[0] and "Report" in seen[0]
+
+
+@pytest.mark.asyncio
+async def test_send_as_sets_from_on_sends_and_drafts():
+    fakes = {"work": FakeGmail()}
+    svc = MultiGmail(config_with(work=MODE_SEND), fakes, send_as={"work": "desk@example.com"})
+    await svc.send_message("work", "bob@example.com", "s", "b")
+    await svc.create_draft("work", "bob@example.com", "s", "b")
+    raws = [fakes["work"].sent[0][0], fakes["work"].drafts[0][0]]
+    assert [email.message_from_bytes(base64.urlsafe_b64decode(r))["From"] for r in raws] == ["desk@example.com"] * 2
+    assert svc.list_accounts()[0]["email"] == "desk@example.com"
