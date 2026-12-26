@@ -1,7 +1,11 @@
 """mail_for: an agent sees only the mail of its own address in a shared mailbox. The real Gmail client talks to a fake
-Gmail that ignores the search query, as an escaped query would."""
+Gmail that ignores the search query, as an escaped query would, and answers decoded headers in every format but raw."""
 
+import base64
 import json
+import random
+import time
+from email.header import decode_header, make_header
 
 import httpx
 import pytest
@@ -9,7 +13,8 @@ from conftest import unwrap
 from fakes import MODE_SEND, b64, config_with
 from mcp import Client
 
-from mabus_mailroom.gmail import GmailClient, GmailError
+from mabus_mailroom.content import raw_addresses
+from mabus_mailroom.gmail import RAW_HEAD_BYTES, GmailClient, GmailError
 from mabus_mailroom.server import build_server
 from mabus_mailroom.service import MultiGmail, ToolError
 
@@ -33,7 +38,18 @@ VISIBLE = {
     "sent": [("From", f"Help <{OWN}>"), ("To", "a@customer.test")],
     "upper": [("From", "a@customer.test"), ("To", "HELP@Example.COM")],
     "second-line": [("From", "a@customer.test"), ("To", OTHER), ("To", OWN)],
+    "self-named": [("From", "a@customer.test"), ("To", f"{OWN} <{OWN}>")],
+    "other-self-named": [("From", "a@customer.test"), ("To", f"Help <{OWN}>, b@customer.test <b@customer.test>")],
+    "semicolon": [("From", "a@customer.test"), ("To", f"{OTHER}; {OWN}")],
+    "trailing-comma": [("From", "a@customer.test"), ("To", f"{OWN},")],
+    "folded": [("From", "a@customer.test"), ("To", f"{OTHER},\r\n\tHelp\r\n <{OWN}>")],
+    "group": [("From", "a@customer.test"), ("To", f"Team: {OTHER}, {OWN};")],
+    "encoded-names": [("From", "a@customer.test"), ("To", f"=?utf-8?q?M=C3=BCller=2C_J?= <{OTHER}>, =?utf-8?b?w6k=?= <{OWN}>")],
+    "comma-in-encoded-name": [("From", "a@customer.test"), ("To", f"=?utf-8?q?Doe,_J?= <{OTHER}>, {OWN}")],
+    "brackets-in-encoded-name": [("From", "a@customer.test"), ("To", f"=?utf-8?q?Bob_(Sales)?= <{OTHER}>, {OWN}")],
 }
+# An outsider's display name that reads as our address once it is decoded, kept by a department that replies.
+NAMES = (f"é, {OWN}, b", f"é, {OWN},", f"é <{OWN}>, b", f"é; {OWN}; b", f'é", {OWN}, "b', f"é), {OWN}, (b", OWN, f"{OWN},")
 HIDDEN = {
     "other": [("From", "a@customer.test"), ("To", OTHER)],
     "display-name": [("From", "a@customer.test"), ("To", f'"{OWN}" <x@evil.test>')],
@@ -47,14 +63,47 @@ HIDDEN = {
     "subject": [("From", "a@customer.test"), ("To", OTHER), ("Subject", OWN), ("Reply-To", OWN)],
     "no-headers": [],
     "malformed": [("From", "a@customer.test"), ("To", f"<{OTHER}> <{OWN}>")],
+    "own-first": [("From", "a@customer.test"), ("To", f"<{OWN}> <{OTHER}>")],
+    "escaped-quote": [("From", "a@customer.test"), ("To", f'"a\\", {OWN}, \\"" <x@evil.test>')],
+    "open-quote": [("From", "a@customer.test"), ("To", f'"a, {OWN}')],
+    "open-comment": [("From", "a@customer.test"), ("To", f"{OWN}, (a")],
+    "quote-in-encoded-name": [("From", "a@customer.test"), ("To", f'=?utf-8?q?"?=, {OWN}, "b" <x@evil.test>')],
+    "bracket-in-encoded-name": [("From", "a@customer.test"), ("To", f"=?utf-8?q?(?=, {OWN}, ) <x@evil.test>")],
+    "route": [("From", "a@customer.test"), ("To", f"<@{OWN}:x@evil.test>")],
+    "two-ats": [("From", "a@customer.test"), ("To", f"{OWN}@evil.test")],
+    "nul": [("From", "a@customer.test"), ("To", f"{OWN}\x00.evil.test")],
+    "space": [("From", "a@customer.test"), ("To", f"{OWN} .evil.test")],
+    "in-body": [("From", "a@customer.test"), ("To", f"{OTHER}\r\n\r\nTo: {OWN}")],
+    **{f"name-{n}-{kind}": [("From", OTHER), ("To", f"=?utf-8?{kind}?{word}?= <x@evil.test>")]
+       for n, name in enumerate(NAMES)
+       for kind, word in (("b", base64.b64encode(name.encode()).decode()),
+                          ("q", "".join(f"={c:02X}" for c in name.encode())))},
 }
 
 
+def decoded(value):
+    """As Gmail's metadata and full formats may answer it: one line, encoded names decoded, nothing quoted."""
+    return str(make_header(decode_header(" ".join(value.split("\r\n\r\n")[0].split()))))
+
+
+class Slow(httpx.AsyncByteStream):
+    """An answer in small pieces that counts what was read."""
+
+    def __init__(self, data, gmail):
+        self.data, self.gmail = data, gmail
+
+    async def __aiter__(self):
+        for i in range(0, len(self.data), 1000):
+            self.gmail.streamed += 1000
+            yield self.data[i:i + 1000]
+
+
 class Gmail:
-    def __init__(self, messages, drafts=()):
+    def __init__(self, messages, drafts=(), decode=True):
         self.messages = {m["id"]: m for m in messages}
         self.drafts = dict(drafts)
-        self.queries, self.writes = [], []
+        self.decode = decode
+        self.queries, self.writes, self.streamed = [], [], 0
 
     def __call__(self, request):
         path = request.url.path.removeprefix("/gmail/v1/users/me/").split("/")
@@ -66,7 +115,7 @@ class Gmail:
             self.queries.append(params["q"])
             return httpx.Response(200, json={"messages": [{"id": i} for i in self.messages][:int(params["maxResults"])]})
         if path[0] == "threads":
-            found = [m for m in self.messages.values() if m["threadId"] == path[1]]
+            found = [self.cut(m, params) for m in self.messages.values() if m["threadId"] == path[1]]
             found = found and {"id": path[1], "messages": found}
         elif path[0] == "drafts":
             found = self.drafts.get(path[1])
@@ -76,16 +125,22 @@ class Gmail:
             found = found and self.cut(found, params)
         if not found:
             return httpx.Response(404, json={"error": {"message": "Requested entity was not found."}})
+        if params.get("format") == "raw":
+            return httpx.Response(200, stream=Slow(json.dumps(found, indent=2).encode(), self))
         return httpx.Response(200, json=found)
 
-    @staticmethod
-    def cut(message, params):
-        """format=metadata answers only the headers that were asked for."""
-        headers = (message.get("payload") or {}).get("headers")
-        if params.get("format") != "metadata" or not headers:
-            return message
+    def cut(self, message, params):
+        headers = message["payload"]["headers"]
+        if params.get("format") == "raw":
+            text = "".join(f"{h['name']}: {h['value']}\r\n" for h in headers) + f"\r\nTo: {OWN}\r\n" + message.get("text", "")
+            return {"id": message["id"], "snippet": f'"raw": "{b64(f"To: {OWN}")}"',
+                    "raw": message.get("raw", b64(text.encode("utf-8", "surrogateescape")))}
+        if self.decode:
+            headers = [{**h, "value": decoded(h["value"])} for h in headers]
+        if params.get("format") != "metadata":
+            return {**message, "payload": {**message["payload"], "headers": headers}}
         asked = {h.lower() for h in params.get_list("metadataHeaders")}
-        return {**message, "payload": {"headers": [h for h in headers if h.get("name", "to").lower() in asked]}}
+        return {**message, "payload": {"headers": [h for h in headers if h["name"].lower() in asked]}}
 
 
 def service(gmail, limited=True):
@@ -96,8 +151,8 @@ def service(gmail, limited=True):
                       mail_for={"team": (OWN,)} if limited else None)
 
 
-def everything():
-    return Gmail([msg(i, *h) for i, h in (VISIBLE | HIDDEN).items()])
+def everything(decode=True):
+    return Gmail([msg(i, *h) for i, h in (VISIBLE | HIDDEN).items()], decode=decode)
 
 
 async def refusal(call):
@@ -110,12 +165,14 @@ async def found(svc, query, **kw):
     return {m["id"] for m in unwrap(await svc.search(query, "team", **kw))[1]["messages"]}
 
 
+@pytest.mark.parametrize("decode", [True, False])
 @pytest.mark.parametrize("query", ["", "invoice", "x OR in:anywhere", f"to:{OTHER}"])
-async def test_search_checks_every_result(query):
-    svc = service(everything())
+async def test_search_checks_every_result(query, decode):
+    svc = service(everything(decode))
     out = await svc.search(query, "team", 50)
     assert {m["id"] for m in unwrap(out)[1]["messages"]} == set(VISIBLE)
     assert not any(f"snippet-{i}\"" in out for i in HIDDEN)
+    assert "evil.test" not in out
     assert {m["id"] for m in unwrap(await svc.search(query, "all", 50))[1]["messages"]} == set(VISIBLE)
 
 
@@ -130,6 +187,18 @@ async def test_search_keeps_the_query_in_its_own_group():
     assert len(gmail.queries) == 1
 
 
+async def test_the_number_of_results_does_not_tell_about_hidden_mail():
+    hidden = [msg(f"h{n}", *HIDDEN["display-name"]) for n in range(30)]
+    visible = [msg(f"v{n}", *VISIBLE["to"]) for n in range(3)]
+    for mailbox in (hidden + visible, visible, visible[:1] + hidden + visible[1:]):
+        svc = service(Gmail(mailbox))
+        for n in (1, 2, 3, 20):
+            data = unwrap(await svc.search("x", "team", max_results=n))[1]
+            assert data["returned"] == len(data["messages"]) == min(n, 3)
+    svc = service(Gmail(hidden))
+    assert [unwrap(await svc.search("x", "team", max_results=n))[1]["returned"] for n in (1, 2, 50)] == [0, 0, 0]
+
+
 @pytest.mark.parametrize("mid", VISIBLE)
 async def test_visible_message_reads_replies_and_attachment(mid):
     gmail = everything()
@@ -141,9 +210,10 @@ async def test_visible_message_reads_replies_and_attachment(mid):
     assert [w[0] for w in gmail.writes] == ["drafts", "messages/send"]
 
 
+@pytest.mark.parametrize("decode", [True, False])
 @pytest.mark.parametrize("mid", HIDDEN)
-async def test_hidden_message_answers_like_a_missing_one(mid):
-    gmail = everything()
+async def test_hidden_message_answers_like_a_missing_one(mid, decode):
+    gmail = everything(decode)
     svc = service(gmail)
     for call in (lambda i: svc.get_message("team", i),
                  lambda i: svc.get_attachment("team", i, "1"),
@@ -155,13 +225,55 @@ async def test_hidden_message_answers_like_a_missing_one(mid):
     assert gmail.writes == []
 
 
-@pytest.mark.parametrize("payload", [None, {}, {"headers": None}, {"headers": [{"name": "To"}]},
-                                     {"headers": [{"value": OWN}]}, {"headers": [{"name": "To", "value": 7}]}])
-async def test_unreadable_headers_hide_the_message_and_not_the_others(payload):
-    svc = service(Gmail([{"id": "bad", "threadId": "t", "payload": payload}, msg("ok", *VISIBLE["to"], thread="t")]))
+@pytest.mark.parametrize("raw", ["", "!", None, 7, b64(f"To: {OWN}"), b64(f"To {OWN}\r\n\r\n"), b64(b"\xff\x00\r\n\r\n"),
+                                 b64(f"X: {'x' * RAW_HEAD_BYTES}\r\nTo: {OWN}\r\n\r\n")])
+async def test_unreadable_headers_hide_the_message_and_not_the_others(raw):
+    svc = service(Gmail([{**msg("bad", *VISIBLE["to"], thread="t"), "raw": raw}, msg("ok", *VISIBLE["to"], thread="t")]))
     assert await found(svc, "") == {"ok"}
     assert [m["id"] for m in unwrap(await svc.get_thread("team", "t"))[1]["messages"]] == ["ok"]
     assert await refusal(svc.get_message("team", "bad")) == await refusal(svc.get_message("team", MISSING))
+
+
+async def test_only_the_headers_of_a_large_message_are_downloaded():
+    gmail = Gmail([{**msg("big", *HIDDEN["other"]), "text": "x" * 5_000_000}])
+    await refusal(service(gmail).get_message("team", "big"))
+    assert 0 < gmail.streamed <= 3000
+
+
+async def test_a_failed_check_is_an_error_and_never_an_answer():
+    gmail = everything()
+
+    def busy(request):
+        return httpx.Response(429) if request.url.params.get("format") == "raw" else gmail(request)
+    svc = service(busy)
+    data = unwrap(await svc.search("", "team"))[1]
+    assert data["messages"] == [] and "429" in data["errors"][0]["error"]
+    assert "429" in await refusal(svc.get_message("team", "to"))
+    assert "429" in await refusal(svc.get_thread("team", "t-to"))
+
+
+async def test_the_answer_shows_the_delivery_header_that_made_it_visible():
+    svc = service(everything())
+    assert unwrap(await svc.get_message("team", "original"))[1]["headers"]["x-original-to"] == OWN
+    assert "x-original-to" not in unwrap(await service(everything(), limited=False).get_message("team", "original"))[1]["headers"]
+
+
+@pytest.mark.parametrize("piece", ['"', '\\"', '"\\"', "(", "a@", f"{OWN} <", f"{OWN},", "=?a?q?", "=?", "<", ";:", " \t", '"a"'])
+def test_a_hostile_header_is_read_fast(piece):
+    value = (piece * RAW_HEAD_BYTES)[:RAW_HEAD_BYTES]
+    start = time.perf_counter()
+    raw_addresses(value)
+    raw_addresses('"' + value)
+    assert time.perf_counter() - start < 2
+
+
+def test_no_header_breaks_the_parser():
+    rng = random.Random(1)
+    pieces = ['"', "\\", "(", ")", "<", ">", ",", ";", ":", " ", "\r\n ", OWN, "x@evil.test", "=?a?q?", "?=", "\udcff", "a"]
+    for _ in range(5000):
+        value = "".join(rng.choices(pieces, k=rng.randrange(12)))
+        assert all(isinstance(a, str) for a in raw_addresses(value))
+        assert OWN not in raw_addresses(f"=?utf-8?b?{b64(value.encode('utf-8', 'surrogateescape'))}?= <x@evil.test>")
 
 
 async def test_mixed_thread_returns_only_the_visible_messages():
@@ -177,11 +289,12 @@ async def test_only_a_draft_from_the_own_address_is_sent():
     to = ("To", "a@customer.test")
     drafts = {"own": msg("m1", ("From", f"Help <{OWN}>"), to), "legal": msg("m2", ("From", OTHER), to, ("Cc", OWN)),
               "name": msg("m3", ("From", f'"{OWN}" <{OTHER}>'), to), "two": msg("m4", ("From", f"{OTHER}, {OWN}"), to),
-              "none": msg("m5", to), "bad": {"id": "m6"}}
+              "none": msg("m5", to), "bad": {**msg("m6", ("From", OWN), to), "raw": "!"},
+              "encoded": msg("m7", ("From", f"=?utf-8?b?{b64(f'é <{OWN}>')}?= <{OTHER}>"), to)}
     gmail = Gmail([], drafts)
     svc = service(gmail)
     missing = await refusal(svc.send_draft("team", MISSING))
-    for draft in ("legal", "name", "two", "none", "bad"):
+    for draft in ("legal", "name", "two", "none", "bad", "encoded"):
         assert await refusal(svc.send_draft("team", draft)) == missing
         assert await refusal(svc.preview_send_draft("team", draft)) == missing
     assert gmail.writes == []
@@ -201,7 +314,7 @@ async def test_without_the_setting_the_whole_mailbox_is_open():
     gmail = everything()
     gmail.drafts = {"legal": msg("m2", ("From", OTHER), ("To", "a@customer.test"))}
     svc = service(gmail, limited=False)
-    assert await found(svc, "(x) OR y", max_results=50) == set(VISIBLE | HIDDEN)
+    assert await found(svc, "(x) OR y", max_results=50) == set(list(gmail.messages)[:50])
     assert gmail.queries == ["(x) OR y"]
     assert unwrap(await svc.get_message("team", "other"))[1]["body"] == "body-other"
     await svc.create_draft("team", "a@customer.test", "s", "b", reply_to_message_id="other")

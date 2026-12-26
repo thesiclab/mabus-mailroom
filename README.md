@@ -308,20 +308,20 @@ MultiGmail(config, clients,
            mail_for={"team": ("help@example.com",)})   # the only mail this agent sees
 ```
 
-With `mail_for`, the service itself checks every message, whatever the agent asks:
+With `mail_for`, the service itself checks the headers of every message as they were sent, whatever the agent asks:
 
 - Visible is a message with exactly that address in To, Cc, `Delivered-To` or `X-Original-To`, or in
   From. Upper and lower case are the same. Display names, look-alike domains and plus-addresses do not count.
-- `search` checks each result after Gmail answers, so it can return fewer than `max_results`. It takes
-  no brackets and no open quotes. `get_thread` returns only the visible messages.
+- `search` checks each result after Gmail answers and fills up to `max_results` from Gmail's newest 100. It
+  takes no brackets and no open quotes. `get_thread` returns only the visible messages.
 - `send_draft` sends only a draft whose From is the agent's own address.
 - A hidden message answers like one that does not exist. A message whose headers cannot be read is hidden.
+- Each message checked costs one more Gmail request, which stops after the headers.
 
 Without `mail_for` the agent sees the whole mailbox. Label names, the calendar and Drive are not limited.
 A Bcc is seen only when a delivery header names the address. A visible message can quote a hidden one.
-From is what the sender wrote, so a forged From also makes a message visible.
-It needs a Python whose `email.utils.getaddresses` has `strict`; on an older one the server does not
-start with this setting.
+From is what the sender wrote, so a forged From also makes a message visible. When more than 100 messages
+match a search, a short answer can still hint that some are hidden.
 
 ## A Google credential adapter (the write door's other half)
 
