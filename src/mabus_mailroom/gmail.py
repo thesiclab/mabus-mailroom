@@ -14,7 +14,9 @@ from typing import Awaitable, Callable
 import httpx
 
 API = "https://gmail.googleapis.com/gmail/v1/users/me"
-_METADATA_HEADERS = ["From", "To", "Subject", "Date"]
+_METADATA_HEADERS = ["From", "To", "Subject", "Date", "Message-ID", "References"]
+# Whose mail a message is (service.py, mail_for): who it is addressed to, delivered to and sent from.
+ADDRESSED_HEADERS = ("from", "to", "cc", "delivered-to", "x-original-to")
 
 
 class GmailError(Exception):
@@ -59,7 +61,7 @@ class GmailClient:
     async def get_message(self, message_id: str, fmt: str = "full") -> dict:
         params: list[tuple[str, str]] = [("format", fmt)]
         if fmt == "metadata":
-            params += [("metadataHeaders", h) for h in _METADATA_HEADERS + ["Message-ID", "References"]]
+            params += [("metadataHeaders", h) for h in _METADATA_HEADERS + ["Cc", "Delivered-To", "X-Original-To"]]
         return await self._request("GET", f"/messages/{message_id}", params=params)
 
     async def get_thread(self, thread_id: str) -> dict:
@@ -77,7 +79,7 @@ class GmailClient:
         return await self._request("POST", "/drafts", json={"message": message}, retry_auth=False)
 
     async def get_draft(self, draft_id: str) -> dict:
-        params = [("format", "metadata")] + [("metadataHeaders", h) for h in ("To", "Cc", "Bcc", "Subject")]
+        params = [("format", "metadata")] + [("metadataHeaders", h) for h in ("From", "To", "Cc", "Bcc", "Subject")]
         return await self._request("GET", f"/drafts/{draft_id}", params=params)
 
     async def get_attachment(self, message_id: str, attachment_id: str, max_bytes: int) -> dict:
