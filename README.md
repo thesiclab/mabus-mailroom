@@ -297,6 +297,32 @@ grants sealed for the adapter instead: `service-config --write-service` preserve
 modes and grants; `export-credential --write-service` permits the corresponding write scopes
 but still requires a pipe. Never copy a write token into the client user's config or store.
 
+## Several agents on one mailbox
+
+A Python service that gives each agent its own server can let them share a mailbox. `MultiGmail`
+takes two optional settings per account alias:
+
+```python
+MultiGmail(config, clients,
+           send_as={"team": "help@example.com"},       # the From address of this agent
+           mail_for={"team": ("help@example.com",)})   # the only mail this agent sees
+```
+
+With `mail_for`, the service itself checks the headers of every message as they were sent, whatever the agent asks:
+
+- Visible is a message with exactly that address in To, Cc, `Delivered-To` or `X-Original-To`, or in
+  From. Upper and lower case are the same. Display names, look-alike domains and plus-addresses do not count.
+- `search` checks each result after Gmail answers and fills up to `max_results` from Gmail's newest 100. It
+  takes no brackets and no open quotes. `get_thread` returns only the visible messages.
+- `send_draft` sends only a draft whose From is the agent's own address.
+- A hidden message answers like one that does not exist. A message whose headers cannot be read is hidden.
+- Each message checked costs one more Gmail request, which stops after the headers.
+
+Without `mail_for` the agent sees the whole mailbox. Label names, the calendar and Drive are not limited.
+A Bcc is seen only when a delivery header names the address. A visible message can quote a hidden one.
+From is what the sender wrote, so a forged From also makes a message visible. When more than 100 messages
+match a search, a short answer can still hint that some are hidden.
+
 ## A Google credential adapter (the write door's other half)
 
 `mabus-mailroom google-auth-adapter` runs the gateway-side half of the write service: one

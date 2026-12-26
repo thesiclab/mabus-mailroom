@@ -22,7 +22,8 @@ from mcp.server.mcpserver.exceptions import ToolError as _MCPToolError
 from .config import ALL, Account, Config
 from .content import (DEFAULT_LIMITS, Limits, attachment_kind, cap_field, clean_text, decode_text_bytes,
                       find_part, header_map, html_to_text, message_full, message_summary, pdf_available,
-                      pdf_to_text, truncate, wrap_untrusted)
+                      pdf_to_text, raw_addresses, truncate, wrap_untrusted)
+from .gmail import GmailError
 
 
 class ToolError(_MCPToolError):
@@ -36,6 +37,7 @@ class ToolError(_MCPToolError):
 class GmailLike(Protocol):
     async def list_message_ids(self, query: str, max_results: int) -> list[str]: ...
     async def get_message(self, message_id: str, fmt: str = "full") -> dict: ...
+    async def raw_headers(self, path: str) -> list[tuple[str, str]]: ...
     async def get_thread(self, thread_id: str) -> dict: ...
     async def list_labels(self) -> list[dict]: ...
     async def create_draft(self, raw_b64url: str, thread_id: str | None = None) -> dict: ...
@@ -52,6 +54,22 @@ def _check_id(value: str, what: str, source: str = "search or get_thread") -> st
     if not isinstance(value, str) or not _ID_RE.match(value):
         raise ToolError(f"{what} must be the id string returned by {source}")
     return value
+
+
+# Whose mail a message is (mail_for): who it is addressed to, delivered to and sent from.
+DELIVERY_HEADERS = ("delivered-to", "x-original-to")
+ADDRESSED_HEADERS = ("from", "to", "cc", *DELIVERY_HEADERS)
+# A limited agent's search always looks at this many of Gmail's answers, never at a number the agent chose: how many
+# come back would tell about hidden mail.
+LIMITED_SEARCH_WINDOW = 100
+
+
+def _addresses(headers: list[tuple[str, str]], names: tuple[str, ...]) -> list[str]:
+    return [address for name, value in headers if name in names for address in raw_addresses(value)]
+
+
+def _not_found() -> GmailError:
+    return GmailError(404, "Requested entity was not found.")
 
 
 class CalendarLike(Protocol):
@@ -181,8 +199,14 @@ class MultiGmail:
     def __init__(self, config: Config, clients: dict[str, GmailLike], limits: Limits = DEFAULT_LIMITS,
                  concurrency: int = 8, rate_limiter: RateLimiter | None = None, read_only: bool = False,
                  unavailable: dict[str, str] | None = None, calendars: dict[str, CalendarLike] | None = None,
-                 drives: dict[str, DriveLike] | None = None, send_as: dict[str, str] | None = None):
+                 drives: dict[str, DriveLike] | None = None, send_as: dict[str, str] | None = None,
+                 mail_for: dict[str, tuple[str, ...]] | None = None):
         self.config = config
+        # alias -> the only addresses whose mail this agent sees in that account; unset means all of it
+        self.mail_for = {alias: frozenset(a.lower() for a in own) for alias, own in (mail_for or {}).items()}
+        if self.mail_for:
+            if unknown := self.mail_for.keys() - config.accounts.keys():
+                raise ValueError(f"mail_for names unknown accounts: {', '.join(sorted(unknown))}")
         # alias -> From address (a "Send mail as" address of that Gmail account); unset means the account's own
         self.send_as = send_as or {}
         self.calendars = calendars or {}
@@ -213,6 +237,50 @@ class MultiGmail:
         async with self._sem:
             return await coro
 
+    async def _fetch(self, alias: str, coro) -> dict:
+        """A Gmail read by id. For a limited agent an id Gmail does not know answers exactly like a hidden one."""
+        try:
+            return await self._call(coro)
+        except GmailError as exc:
+            if alias in self.mail_for and exc.status in (400, 404):
+                raise _not_found() from None
+            raise
+
+    async def _visible(self, alias: str, message_id: str) -> bool:
+        """Whether a limited agent may see the message, decided by its headers as they were sent."""
+        try:
+            headers = await self._call(self.clients[alias].raw_headers(f"messages/{message_id}"))
+        except GmailError as exc:
+            if exc.status in (400, 404):
+                return False
+            raise
+        return not self.mail_for[alias].isdisjoint(_addresses(headers, ADDRESSED_HEADERS))
+
+    async def _visible_ids(self, alias: str, ids: list[str], wanted: int) -> list[str]:
+        """The first `wanted` visible ids."""
+        found: list[str] = []
+        while ids and len(found) < wanted:
+            size = max(wanted - len(found), 8)
+            batch, ids = ids[:size], ids[size:]
+            seen = await asyncio.gather(*(self._visible(alias, i) for i in batch))
+            found += [i for i, visible in zip(batch, seen) if visible]
+        return found[:wanted]
+
+    async def _message(self, alias: str, message_id: str, fmt: str) -> dict:
+        if alias in self.mail_for and not await self._visible(alias, message_id):
+            raise _not_found()
+        return await self._fetch(alias, self.clients[alias].get_message(message_id, fmt))
+
+    def _full(self, alias: str, msg: dict, budget: int) -> tuple[dict, int]:
+        view, used = message_full(alias, msg, budget, self.limits)
+        if alias in self.mail_for:  # why this agent sees it, when To and Cc do not say so
+            for name in DELIVERY_HEADERS:
+                values = [h.get("value") or "" for h in (msg.get("payload") or {}).get("headers") or []
+                          if (h.get("name") or "").lower() == name]
+                if values:
+                    view["headers"][name] = cap_field(", ".join(values), self.limits.header_chars)
+        return view, used
+
     # ------------------------------------------------------------ tools
 
     def list_accounts(self) -> list[dict]:
@@ -226,7 +294,16 @@ class MultiGmail:
 
     async def _search_one(self, alias: str, query: str, max_results: int) -> list[dict]:
         client = self.clients[alias]
-        ids = await self._call(client.list_message_ids(query, max_results))
+        limited = alias in self.mail_for
+        if limited:
+            # A bracket or an open quote would leave the group below: the number of answers would tell about hidden mail.
+            if any(c in query for c in "(){}") or query.count('"') % 2:
+                raise ToolError("this account's search takes no brackets or open quotes; use plain terms, \"quotes\" and OR")
+            terms = " ".join(f"{op}:{a}" for a in sorted(self.mail_for[alias]) for op in ("to", "cc", "deliveredto", "from"))
+            query = f"{{{terms}}} ({query})" if query.strip() else f"{{{terms}}}"
+        ids = await self._call(client.list_message_ids(query, LIMITED_SEARCH_WINDOW if limited else max_results))
+        if limited:  # the search terms only narrow; this check decides
+            ids = await self._visible_ids(alias, ids, max_results)
         msgs = await asyncio.gather(*(self._call(client.get_message(i, "metadata")) for i in ids))
         return [message_summary(alias, m, self.limits) for m in msgs]
 
@@ -266,19 +343,25 @@ class MultiGmail:
         self._rate.check()
         acc = self.account(account)
         _check_id(message_id, "message_id")
-        msg = await self._call(self.clients[acc.alias].get_message(message_id, "full"))
-        view, _ = message_full(acc.alias, msg, self.limits.response_chars, self.limits)
+        msg = await self._message(acc.alias, message_id, "full")
+        view, _ = self._full(acc.alias, msg, self.limits.response_chars)
         return wrap_untrusted("message", view)
 
     async def get_thread(self, account: str, thread_id: str) -> str:
         self._rate.check()
         acc = self.account(account)
         _check_id(thread_id, "thread_id")
-        thread = await self._call(self.clients[acc.alias].get_thread(thread_id))
+        thread = await self._fetch(acc.alias, self.clients[acc.alias].get_thread(thread_id))
+        messages = thread.get("messages") or []
+        if acc.alias in self.mail_for:
+            visible = await self._visible_ids(acc.alias, [m["id"] for m in messages], len(messages))
+            messages = [m for m in messages if m["id"] in visible]
+            if not messages:
+                raise _not_found()
         budget = self.limits.response_chars
         views = []
-        for msg in thread.get("messages") or []:
-            view, used = message_full(acc.alias, msg, budget, self.limits)
+        for msg in messages:
+            view, used = self._full(acc.alias, msg, budget)
             budget -= used
             views.append(view)
         data = {"account": acc.alias, "thread_id": thread.get("id"), "message_count": len(views), "messages": views}
@@ -318,8 +401,7 @@ class MultiGmail:
             raise ToolError(f"too many recipients ({len(recipients)}); the limit is {self.limits.max_recipients}")
         return recipients
 
-    async def _build(self, client: GmailLike, to, subject, body, cc, bcc, reply_to_message_id,
-                     alias: str) -> tuple[str, str | None]:
+    async def _build(self, to, subject, body, cc, bcc, reply_to_message_id, alias: str) -> tuple[str, str | None]:
         msg = EmailMessage()
         if alias in self.send_as:
             msg["From"] = self.send_as[alias]
@@ -332,7 +414,7 @@ class MultiGmail:
         thread_id = None
         if reply_to_message_id:
             _check_id(reply_to_message_id, "reply_to_message_id")
-            original = await self._call(client.get_message(reply_to_message_id, "metadata"))
+            original = await self._message(alias, reply_to_message_id, "metadata")
             headers = header_map(original.get("payload") or {})
             mid = headers.get("message-id")
             if mid and "\n" not in mid and "\r" not in mid:
@@ -372,7 +454,7 @@ class MultiGmail:
         acc = self._draft_account(account)
         self._validate_outgoing(to, subject, body, cc, bcc)
         client = self.clients[acc.alias]
-        raw, thread_id = await self._build(client, to, subject, body, cc, bcc, reply_to_message_id, acc.alias)
+        raw, thread_id = await self._build(to, subject, body, cc, bcc, reply_to_message_id, acc.alias)
         draft = await self._call(client.create_draft(raw, thread_id))
         return f"Draft created in account {acc.alias!r} (draft id {draft.get('id')}). It has NOT been sent."
 
@@ -402,14 +484,18 @@ class MultiGmail:
         acc = self.send_account(account)
         recipients = self._validate_outgoing(to, subject, body, cc, bcc)
         client = self.clients[acc.alias]
-        raw, thread_id = await self._build(client, to, subject, body, cc, bcc, reply_to_message_id, acc.alias)
+        raw, thread_id = await self._build(to, subject, body, cc, bcc, reply_to_message_id, acc.alias)
         sent = await self._call(client.send_message(raw, thread_id))
         return (f"SENT from account {acc.alias!r} to {len(recipients)} recipient(s). "
                 f"Message id {sent.get('id')}, thread {sent.get('threadId')}.")
 
     async def _draft_recipients(self, acc: Account, draft_id: str) -> tuple[dict, list[str]]:
         _check_id(draft_id, "draft_id")
-        draft = await self._call(self.clients[acc.alias].get_draft(draft_id))
+        if acc.alias in self.mail_for:  # only a draft from this agent's own address
+            headers = await self._fetch(acc.alias, self.clients[acc.alias].raw_headers(f"drafts/{draft_id}"))
+            if _addresses(headers, ("from",)) != [(self.send_as.get(acc.alias) or acc.email).lower()]:
+                raise _not_found()
+        draft = await self._fetch(acc.alias, self.clients[acc.alias].get_draft(draft_id))
         headers = header_map((draft.get("message") or {}).get("payload") or {})
         for k in ("to", "cc", "bcc"):
             if "\n" in headers.get(k, "") or "\r" in headers.get(k, ""):
@@ -821,7 +907,7 @@ class MultiGmail:
         if not isinstance(part_id, str) or not re.match(r"^[0-9][0-9.]{0,30}$", part_id):
             raise ToolError("part_id must be the part_id listed under attachments by get_message")
         client = self.clients[acc.alias]
-        msg = await self._call(client.get_message(message_id, "full"))
+        msg = await self._message(acc.alias, message_id, "full")
         part = find_part(msg.get("payload") or {}, part_id)
         if part is None:
             raise ToolError(f"message {message_id} has no attachment with part_id {part_id}")

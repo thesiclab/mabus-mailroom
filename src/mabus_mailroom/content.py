@@ -198,6 +198,66 @@ def header_map(payload: dict) -> dict[str, str]:
     return out
 
 
+# A quoted text, an encoded word (RFC 2047) or one character.
+_ADDRESS_TOKEN_RE = re.compile(r'"(?:[^"\\]|\\.)*"|=\?[^?\s]+\?[BbQq]\?[^?\s]*\?=|.', re.S)
+_ADDRESS_SPECIALS = frozenset('"<>()\\')  # inside an encoded word these could hide or open a quote, comment or bracket
+_CLOSED_COMMENT_RE = re.compile(r'\([^()\\"<>]*\)')  # harmless there: it hides nothing outside the word
+_FOLD = " \t\r\n"
+
+
+def raw_addresses(value: str) -> list[str]:
+    """The address of each entry in one address header as it was sent (never decoded), lower case.
+
+    An entry is `name <address>` or only an address; a comma, a semicolon or a group's colon ends it. Names, quoted text,
+    comments and encoded words never count as an address. An entry that can be read two ways gives "". A header with an
+    open quote, comment or bracket gives nothing at all."""
+    found: list[str] = []
+    text: list[str] = []            # what stands outside <> in this entry
+    inner: list[str] | None = None  # what stands inside <>
+    is_open = clear = False         # inside <> now; no text and no second <> after it
+    depth = 0                       # nested comments
+    for match in _ADDRESS_TOKEN_RE.finditer(value + ","):  # one by one: stopping at the first open quote keeps it linear
+        token = match[0]
+        quoted = len(token) > 1
+        if token in ('"', "\\") or (quoted and token[0] == "="
+                                    and not _ADDRESS_SPECIALS.isdisjoint(_CLOSED_COMMENT_RE.sub("", token))):
+            return []
+        if token == "(":
+            depth += 1
+        elif token == ")":
+            if not depth:
+                return []
+            depth -= 1
+            (inner if is_open else text).append(" ")
+        elif depth:
+            if quoted and token[0] == '"':
+                return []
+        elif token == "<":
+            if is_open:
+                return []
+            is_open, clear, inner = True, inner is None, []
+        elif token == ">":
+            if not is_open:
+                return []
+            is_open = False
+        elif is_open:
+            inner.append('"' if quoted else token)
+        elif token == ":":
+            if inner is not None:
+                return []
+            text = []
+        elif token in (",", ";"):
+            address = "".join(text if inner is None else inner).strip(_FOLD)
+            if address or inner is not None:
+                found.append(address.lower() if address.isascii() and (inner is None or clear) else "")
+            text, inner = [], None
+        else:
+            if inner is not None and token not in _FOLD:
+                clear = False
+            text.append('"' if quoted else token)
+    return [] if depth or is_open else found
+
+
 def find_part(payload: dict, part_id: str) -> dict | None:
     for part in _walk(payload or {}):
         if part.get("partId") == part_id and part.get("filename"):

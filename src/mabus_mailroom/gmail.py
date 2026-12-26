@@ -9,12 +9,36 @@ Calls used, with the narrowest scope each accepts:
 
 from __future__ import annotations
 
-from typing import Awaitable, Callable
+import re
+from email.parser import BytesHeaderParser
+from typing import AsyncIterator, Awaitable, Callable
 
 import httpx
 
+from .content import _b64url_decode
+
 API = "https://gmail.googleapis.com/gmail/v1/users/me"
 _METADATA_HEADERS = ["From", "To", "Subject", "Date"]
+
+
+_RAW_RE = re.compile(rb'"raw":\s*"([A-Za-z0-9_-]*)')  # a quote inside a JSON text is escaped, so only the real key fits
+_HEAD_END_RE = re.compile(rb"\r?\n\r?\n")
+RAW_HEAD_BYTES = 400_000  # of the answer: about 290 KB of headers
+
+
+async def _raw_head(chunks: AsyncIterator[bytes]) -> bytes:
+    """The header block of the message in a format=raw answer. Reads no further than its end; b"" when it has none
+    within RAW_HEAD_BYTES."""
+    seen = b""
+    async for chunk in chunks:
+        seen += chunk
+        if found := _RAW_RE.search(seen[:RAW_HEAD_BYTES]):
+            head = _b64url_decode(found[1].decode("ascii"))
+            if end := _HEAD_END_RE.search(head):
+                return head[:end.end()]
+        if len(seen) >= RAW_HEAD_BYTES:
+            break
+    return b""
 
 
 class GmailError(Exception):
@@ -61,6 +85,22 @@ class GmailClient:
         if fmt == "metadata":
             params += [("metadataHeaders", h) for h in _METADATA_HEADERS + ["Message-ID", "References"]]
         return await self._request("GET", f"/messages/{message_id}", params=params)
+
+    async def raw_headers(self, path: str) -> list[tuple[str, str]]:
+        """The headers of `messages/ID` or `drafts/ID` exactly as sent: nothing decoded, long lines not joined. Gmail's
+        other formats may answer decoded names, in which a name can look like an address. The download stops after the
+        headers, so bodies and attachments are not fetched. [] when they cannot be read."""
+        for renew in (False, True):
+            token = await self._get_token(renew)
+            async with self._http.stream("GET", f"{API}/{path}", params={"format": "raw"},
+                                         headers={"Authorization": f"Bearer {token}"}) as resp:
+                if resp.status_code == 401 and not renew:
+                    continue
+                if resp.status_code >= 400:
+                    raise GmailError(resp.status_code, resp.reason_phrase)
+                head = await _raw_head(resp.aiter_bytes())
+                break
+        return [(name.lower(), str(value)) for name, value in BytesHeaderParser().parsebytes(head).raw_items()]
 
     async def get_thread(self, thread_id: str) -> dict:
         return await self._request("GET", f"/threads/{thread_id}", params={"format": "full"})
