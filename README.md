@@ -382,6 +382,17 @@ authenticating with a signed run token from `--token-file` (default
 cannot reach the OAuth token endpoint, name a host, add a header, follow a redirect, or leave
 the Gmail/Calendar/Drive path families; writes are never retried, and a rotated refresh token
 stays in memory because the credentials store is read-only.
+
+With `--direct` the adapter needs no gate and no run token. It calls `oauth2.googleapis.com`,
+`gmail.googleapis.com` and `www.googleapis.com` itself over TLS and no other host. The gate no longer
+checks the calls then, so the adapter does: only the mail and calendar calls Mailroom makes pass, with
+their own query keys and body fields. Drive is not one of them. `mabus-mailroom item17-door` works with
+either way.
+
+```sh
+mabus-mailroom google-auth-adapter --direct --frontend-uid example-mailroom --socket-group example-mailroom
+```
+
 Requests without `Content-Length` have no body; malformed lengths and `Transfer-Encoding`
 are rejected.
 

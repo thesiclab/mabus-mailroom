@@ -468,9 +468,12 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--frontend-uid", metavar="UID",
                    default=os.environ.get("MABUS_GOOGLE_AUTH_FRONTEND_UID", gw.FRONTEND_UID_DEFAULT),
                    help="user (or uid) of the only peer served, from SO_PEERCRED (default: %(default)s)")
+    g.add_argument("--direct", action="store_true",
+                   help="call Google itself over TLS instead of through a gate: only Google's three API hosts and only "
+                        "the mail and calendar calls Mailroom makes, no Drive. The gate and run-token options are not used")
     g.add_argument("--gate-socket", metavar="PATH",
                    default=os.environ.get("MABUS_GATE_SOCKET", gw.GATE_SOCKET_DEFAULT),
-                   help="the mabus gate's socket, the only way to Google (default: %(default)s)")
+                   help="the mabus gate's socket, the way to Google without --direct (default: %(default)s)")
     g.add_argument("--refresh-socket", metavar="PATH",
                    default=os.environ.get("MABUS_REFRESH_SOCKET", gw.REFRESH_SOCKET_DEFAULT),
                    help="the mint's refresh socket for the signed run token (default: %(default)s)")
