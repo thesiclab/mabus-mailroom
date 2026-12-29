@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mabus-mailroom"
-version = "0.6.0"
+version = "0.7.0"
 description = "Mabus Mailroom: an MCP server that gives an AI agent access to several Gmail accounts at once: read-only by default, drafts and sending opt-in per account"
 readme = "README.md"
 license = "AGPL-3.0-only"

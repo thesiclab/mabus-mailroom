@@ -297,6 +297,49 @@ grants sealed for the adapter instead: `service-config --write-service` preserve
 modes and grants; `export-credential --write-service` permits the corresponding write scopes
 but still requires a pipe. Never copy a write token into the client user's config or store.
 
+## Behind an Item 17 door
+
+`mabus-mailroom item17-door` serves streamable HTTP at `/mcp` to the callers of an
+[Item 17](https://github.com/thesiclab/item17) door. Item 17 names the caller in a header, and each caller gets its own view:
+
+| Caller | View | Sending |
+| --- | --- | --- |
+| the operator's session, an installed job | every account | the human confirms each send |
+| an enrolled workload | only what the workloads file gives it: mail and calendars, no Drive | no confirmation, because a workload has no human to ask |
+| any other caller, or a workload that is not in the file | refused with 403 | |
+
+Which tools a session or job may call is up to the rules in the door file.
+
+systemd opens the socket. Only the group of Item 17's gateway may connect, and the caller header can be trusted only because of that:
+
+```ini
+[Socket]
+ListenStream=/run/example-mailroom/mailroom.sock
+SocketGroup=item17-agw
+SocketMode=0660
+```
+
+```sh
+mabus-mailroom item17-door --prefix item17 --workloads /etc/example-mailroom/workloads.json
+```
+
+`--prefix` is the name Item 17 is installed with. The workloads file has one entry per enrolled workload. `send_as` and
+`mail_for` are optional and work as [below](#several-agents-on-one-mailbox):
+
+```json
+{
+  "support": {
+    "accounts": ["team"],
+    "send_as": {"team": "help@example.com"},
+    "mail_for": {"team": ["help@example.com"]}
+  }
+}
+```
+
+The command does not start when the file has an unknown key, account or a malformed address. It holds no Google
+credentials: `--google-auth-socket` names the [credential adapter](#a-google-credential-adapter-the-write-doors-other-half),
+which has to accept this program's user (`--frontend-uid`).
+
 ## Several agents on one mailbox
 
 A Python service that gives each agent its own server can let them share a mailbox. `MultiGmail`

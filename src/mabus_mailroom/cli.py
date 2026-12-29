@@ -298,6 +298,12 @@ def cmd_google_auth_adapter(args) -> int:
     return run(args)
 
 
+def cmd_item17_door(args) -> int:
+    from .item17door import cmd_item17_door as run
+
+    return run(args)
+
+
 # ----------------------------------------------------------------------------- service copies
 
 def cmd_export_credential(args) -> int:
@@ -475,6 +481,16 @@ def build_parser() -> argparse.ArgumentParser:
                         "(default: $CREDENTIALS_DIRECTORY)")
     g.add_argument("--home", metavar="DIR", help="config directory (same as MABUS_MAILROOM_HOME)")
     g.set_defaults(func=cmd_google_auth_adapter)
+
+    d = sub.add_parser("item17-door",
+                       help="serve MCP on a systemd Unix socket behind an Item 17 door, with a view per caller")
+    d.add_argument("--prefix", required=True, help="the name Item 17 is installed with, used in its header names")
+    d.add_argument("--workloads", metavar="FILE",
+                   help="JSON file with the accounts, send_as and mail_for of each enrolled workload; without it "
+                        "every workload is refused")
+    d.add_argument("--google-auth-socket", metavar="PATH", default=gw.ADAPTER_SOCKET_DEFAULT,
+                   help="the google-auth adapter's Unix socket, the only way to Google (default: %(default)s)")
+    d.set_defaults(func=cmd_item17_door)
 
     e = sub.add_parser("export-credential", help="print one stored secret as JSON into a pipe (for sealing)")
     e.add_argument("what", help="'client' or an account alias")
