@@ -14,9 +14,15 @@ credentials directory (:class:`~mabus_mailroom.tokenstore.CredentialsDirStore`, 
 ``mailroom-client`` and ``mailroom-account-<alias>``, or one ``authorized_user`` file per account
 under the second name, which brings its own client), access tokens are refreshed in memory and
 attached as ``Authorization: Bearer ...``, and the refresh itself is a POST to the token family
-through the mabus gate — the adapter opens no network connection of its own, only the gate's Unix
-socket, authenticated with its signed run token (refreshed through the mint's refresh socket,
-never a stale fixed copy). A rotated refresh token lives in memory only: the credentials store is
+on the same way out. There are two ways to Google:
+
+- through the mabus gate (the default): the adapter opens no network connection of its own, only the
+  gate's Unix socket, authenticated with its signed run token (refreshed through the mint's refresh
+  socket, never a stale fixed copy);
+- ``--direct``: the adapter calls Google's three API hosts itself over TLS, and no other host. It then
+  checks each call against the exact list the gate would have checked (``googlewire.DIRECT_CALLS``).
+
+A rotated refresh token lives in memory only: the credentials store is
 read-only, exactly like the read-only service copy.
 
 The door can never reach ``/token``, never name a host, never add a header the adapter did not
@@ -36,6 +42,7 @@ import os
 import pwd
 import signal
 import socket
+import ssl
 import stat
 import struct
 import sys
@@ -56,6 +63,7 @@ RUN_TOKEN_MARGIN = 120.0        # refresh this close to expiry
 REFRESH_POLL = 30.0             # the background refresher's tick
 REFRESH_BACKOFF = (30.0, 60.0, 120.0, 300.0)
 GATE_TIMEOUT = httpx.Timeout(120.0, connect=10.0)
+STOP_GRACE = 10.0               # how long a running request may still take when the adapter stops
 
 
 # One authorized_user file: what it must hold, and the keys that tell it from a file with only a refresh token.
@@ -173,38 +181,26 @@ class RunTokenSource:
                     await self._refresh_once()
 
 
-class GateClient:
-    """Google calls as ``{METHOD} /google-api{google-path-with-query}`` on the gate socket.
+class GoogleWay:
+    """What both ways to Google share: one request, a capped answer, no redirect followed."""
 
-    Exactly three headers are ever sent: the run token (``x-mabus-token``), the body's
-    content-type, and — for the API families only — the Google ``Authorization`` the adapter
-    itself built. Redirects are never followed; nothing here invents a host or a path.
-    """
+    def __init__(self, inner: httpx.AsyncBaseTransport, base_url: str = ""):
+        self._client = httpx.AsyncClient(transport=inner, base_url=base_url, timeout=GATE_TIMEOUT,
+                                         follow_redirects=False, trust_env=False)
 
-    def __init__(self, inner: httpx.AsyncBaseTransport, tokens: RunTokenSource):
-        self._inner = inner
-        self._tokens = tokens
-        self._client = httpx.AsyncClient(transport=inner, base_url="http://mabus-gate",
-                                         timeout=GATE_TIMEOUT, follow_redirects=False)
+    def check(self, method: str, target: str, body: bytes) -> None:
+        """Raise TargetRefused for a call this way does not allow. The gate checks for itself."""
 
-    async def call(self, method: str, target: str, *, body: bytes = b"",
-                   content_type: str | None = None, authorization: str | None = None) -> httpx.Response:
-        headers = {gw.TOKEN_HEADER: await self._tokens.get()}
-        if content_type:
-            headers["content-type"] = content_type
-        if authorization:
-            headers["authorization"] = authorization
-        path, _, query = target.removeprefix(gw.GATE_ROUTE).partition("?")
-        family = gw.family_of(path)
-        if family is None:
-            raise AdapterError("unrecognized gate destination")
+    async def _fetch(self, method: str, family: str, target: str, url: httpx.URL | str, headers: dict[str, str],
+                     body: bytes) -> httpx.Response:
+        path, _, query = target.partition("?")
         cap = gw.FAMILY_RESPONSE_CAPS[family]
         content_read = family == gw.FAMILY_DRIVE and method == "GET" and (
             path.endswith("/export") or "media" in parse_qs(query).get("alt", ()))
         if content_read:
             from .service import DRIVE_CONTENT_BYTES
             cap = min(cap, DRIVE_CONTENT_BYTES)
-        async with self._client.stream(method, target, content=body or None, headers=headers) as response:
+        async with self._client.stream(method, url, content=body or None, headers=headers) as response:
             data = bytearray()
             async for chunk in response.aiter_bytes(65536):
                 if len(chunk) > cap - len(data):
@@ -219,16 +215,78 @@ class GateClient:
         await self._client.aclose()
 
 
+def _family(target: str) -> str:
+    family = gw.family_of(target.partition("?")[0])
+    if family is None:
+        raise AdapterError("unrecognized Google destination")
+    return family
+
+
+def _headers(content_type: str | None, authorization: str | None) -> dict[str, str]:
+    return {**({"content-type": content_type} if content_type else {}),
+            **({"authorization": authorization} if authorization else {})}
+
+
+class GateClient(GoogleWay):
+    """Google calls as ``{METHOD} /google-api{google-path-with-query}`` on the gate socket.
+
+    Exactly three headers are ever sent: the run token (``x-mabus-token``), the body's
+    content-type, and — for the API families only — the Google ``Authorization`` the adapter
+    itself built. Redirects are never followed; nothing here invents a host or a path.
+    """
+
+    def __init__(self, inner: httpx.AsyncBaseTransport, tokens: RunTokenSource):
+        super().__init__(inner, "http://mabus-gate")
+        self._tokens = tokens
+
+    async def call(self, method: str, target: str, *, body: bytes = b"",
+                   content_type: str | None = None, authorization: str | None = None) -> httpx.Response:
+        headers = {gw.TOKEN_HEADER: await self._tokens.get(), **_headers(content_type, authorization)}
+        return await self._fetch(method, _family(target), target, gw.GATE_ROUTE + target, headers, body)
+
+
+class GoogleHostsTransport(httpx.AsyncBaseTransport):
+    """The only network connections of ``--direct``: HTTPS to Google's three API hosts, certificates checked against
+    the system's CAs."""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport | None = None):
+        self._inner = inner or httpx.AsyncHTTPTransport(verify=ssl.create_default_context(), trust_env=False)
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        url = request.url
+        if url.scheme != "https" or url.port is not None or url.host not in gw.FAMILY_HOSTS.values():
+            raise httpx.UnsupportedProtocol("not one of Google's API hosts")
+        return await self._inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+class DirectClient(GoogleWay):
+    """Google calls straight to Google. The path picks the host; no caller can name one."""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport | None = None):
+        super().__init__(GoogleHostsTransport(inner))
+
+    def check(self, method: str, target: str, body: bytes) -> None:
+        gw.check_direct_call(method, target, body)
+
+    async def call(self, method: str, target: str, *, body: bytes = b"",
+                   content_type: str | None = None, authorization: str | None = None) -> httpx.Response:
+        family = _family(target)
+        url = httpx.URL(scheme="https", host=gw.FAMILY_HOSTS[family], raw_path=target.encode("ascii"))
+        return await self._fetch(method, family, target, url, _headers(content_type, authorization), body)
+
+
 class TokenUrlTransport(httpx.AsyncBaseTransport):
-    """Puts the OAuth token endpoint itself onto the gate: the adapter's own refresh calls.
+    """Puts the OAuth token endpoint itself onto the same way out: the adapter's own refresh calls.
 
     ``oauth.AccessTokenCache`` posts to ``https://oauth2.googleapis.com/token``; this transport
-    is the only way out for that request, mapping it to the gate's token family (form body,
+    is the only way out for that request, mapping it to the token family (form body,
     no Authorization header — client credentials stay in the body).
     """
 
-
-    def __init__(self, gate: GateClient):
+    def __init__(self, gate: GateClient | DirectClient):
         self._gate = gate
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -237,7 +295,7 @@ class TokenUrlTransport(httpx.AsyncBaseTransport):
             return httpx.Response(400, json={"error": {"code": 400,
                                                        "message": "this transport only serves POST /token"}})
         body = await gw.request_body(request)
-        resp = await self._gate.call(request.method, gw.GATE_ROUTE + "/token", body=body,
+        resp = await self._gate.call(request.method, "/token", body=body,
                                      content_type=request.headers.get("content-type"))
         return httpx.Response(resp.status_code, headers=dict(resp.headers), content=resp.content)
 
@@ -263,7 +321,7 @@ class GoogleAuthApp:
     the gate) with no socket anywhere.
     """
 
-    def __init__(self, config: Config, gate: GateClient, caches: dict[str, AccessTokenCache],
+    def __init__(self, config: Config, gate: GateClient | DirectClient, caches: dict[str, AccessTokenCache],
                  unavailable: dict[str, str] | None = None,
                  oauth_http: httpx.AsyncClient | None = None):
         self._config = config
@@ -273,7 +331,7 @@ class GoogleAuthApp:
         self._oauth_http = oauth_http
 
     @classmethod
-    def open(cls, config: Config, store: TokenStore, gate: GateClient) -> "GoogleAuthApp":
+    def open(cls, config: Config, store: TokenStore, gate: GateClient | DirectClient) -> "GoogleAuthApp":
         """Read the sealed credentials and build the token caches.
 
         An account's file holds its refresh token and uses the shared client, or it is a whole ``authorized_user``
@@ -401,6 +459,10 @@ class GoogleAuthApp:
             raise _Refused(400, f"content-type {content_type!r} is not accepted for the {family} family")
         if len(body) > gw.FAMILY_BODY_CAPS[family]:
             raise _Refused(413, f"body over the {family} family's cap")
+        try:
+            self._gate.check(method, target, body)
+        except gw.TargetRefused as exc:
+            raise _Refused(403, str(exc), "forbidden") from None
         if alias not in self._caches:
             return 503, "application/json", _error_body(
                 503, f"account {alias!r}: {self._unavailable.get(alias, 'no credential')}")
@@ -408,7 +470,7 @@ class GoogleAuthApp:
         cache = self._caches[alias]
 
         async def _call(access_token: str) -> httpx.Response:
-            return await self._gate.call(method, gw.GATE_ROUTE + target, body=body,
+            return await self._gate.call(method, target, body=body,
                                          content_type=content_type if body else None,
                                          authorization=f"Bearer {access_token}")
 
@@ -569,12 +631,30 @@ async def serve(app: GoogleAuthApp, path: str, allowed_uids: set[int], mode: int
     """Bind and serve until `stop` is set (SIGTERM/SIGINT for the CLI)."""
     sock = prepare_socket(path, mode, group)
     stop = stop or asyncio.Event()
-    server = await asyncio.start_unix_server(lambda r, w: _connection(app, r, w, allowed_uids), sock=sock)
+    open_connections: dict[asyncio.Task, asyncio.StreamReader] = {}
+
+    async def connection(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        task = asyncio.current_task()
+        open_connections[task] = reader
+        try:
+            await _connection(app, reader, writer, allowed_uids)
+        finally:
+            del open_connections[task]
+
+    server = await asyncio.start_unix_server(connection, sock=sock)
     log.info("serving %s for uid(s) %s", path, sorted(allowed_uids))
     try:
         await stop.wait()
     finally:
         server.close()
+        # The door keeps idle connections open. End those now; a running request may finish its answer.
+        for reader in open_connections.values():
+            reader.feed_eof()
+        if open_connections:
+            _, late = await asyncio.wait(list(open_connections), timeout=STOP_GRACE)
+            for task in late:
+                task.cancel()
+            await asyncio.gather(*late, return_exceptions=True)
         await server.wait_closed()
         try:
             os.unlink(path)
@@ -592,34 +672,30 @@ def cmd_google_auth_adapter(args) -> int:
         os.environ["MABUS_MAILROOM_HOME"] = args.home
     try:
         cfg = Config.load()
-        token_file = args.token_file or default_token_file()
-        token = Path(token_file).read_text(encoding="ascii").strip()
-        if not token:
-            raise AdapterError(f"{token_file} is empty; the unit needs a signed run token")
+        tokens = None
+        if not args.direct:
+            token_file = args.token_file or default_token_file()
+            token = Path(token_file).read_text(encoding="ascii").strip()
+            if not token:
+                raise AdapterError(f"{token_file} is empty; the unit needs a signed run token")
+            tokens = RunTokenSource(token, args.refresh_socket)
         frontend_uid = resolve_frontend_uid(args.frontend_uid)
         store = CredentialsDirStore(args.credentials_dir)
-        inner = gw.unix_async_transport(args.gate_socket)
-
-        tokens = RunTokenSource(token, args.refresh_socket)
 
         async def main() -> None:
-            gate = GateClient(inner, tokens)
+            gate = GateClient(gw.unix_async_transport(args.gate_socket), tokens) if tokens else DirectClient()
             stop = asyncio.Event()
-
-            def _signal(_sig, _frame) -> None:
-                stop.set()
-
-            signal.signal(signal.SIGTERM, _signal)
-            signal.signal(signal.SIGINT, _signal)
+            for sig in (signal.SIGTERM, signal.SIGINT):    # signal.signal would not wake an idle event loop
+                asyncio.get_running_loop().add_signal_handler(sig, stop.set)
             app = GoogleAuthApp.open(cfg, store, gate)
-            refresh_task = asyncio.create_task(tokens.run(stop))
+            refresh_task = asyncio.create_task(tokens.run(stop)) if tokens else None
             try:
                 await serve(app, args.socket, {frontend_uid}, args.socket_mode, args.socket_group, stop)
             finally:
-                refresh_task.cancel()
+                if refresh_task:
+                    refresh_task.cancel()
                 await app.aclose()
                 await gate.aclose()
-
 
         asyncio.run(main())
     except (AdapterError, OSError, StoreError, ValueError) as exc:

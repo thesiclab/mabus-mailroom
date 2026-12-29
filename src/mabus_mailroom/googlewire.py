@@ -12,7 +12,9 @@ without httpx installed.
 
 from __future__ import annotations
 
+import json
 import re
+from typing import NamedTuple
 
 # The route on the gate (signed run-token scope) and the framework's header names/defaults.
 GATE_ROUTE = "/google-api"
@@ -78,6 +80,44 @@ FAMILY_RESPONSE_CAPS = {
     FAMILY_DRIVE: 64 * 1024 * 1024,
     FAMILY_UPLOAD: 64 * 1024 * 1024,
 }
+
+# The exact calls Mailroom makes. With --direct no gate checks a call, so the adapter allows only these: no Drive, no
+# deleting of mail, no settings. `params` are the allowed query keys, `body` the allowed top-level JSON fields.
+_ID = r"[A-Za-z0-9_-]{1,128}"
+_MAIL = "/gmail/v1/users/me/"
+_CALENDARS = "/calendar/v3/calendars/"
+_CAL_ID = r"(?:primary|(?:[A-Za-z0-9._-]|%25|%23|%2[Bb]){1,200}(?:%40|@)[A-Za-z0-9.-]{1,120})"
+_EVENTS = _CALENDARS + _CAL_ID + "/events"
+_EVENT = _EVENTS + r"/[A-Za-z0-9_-]{1,1024}"
+_EVENT_FIELDS = ("summary", "start", "end", "description", "location", "attendees")
+DIRECT_BODY_CAP = 1024 * 1024       # a message has at most 100,000 characters and no attachments
+
+
+class Call(NamedTuple):
+    method: str
+    path: str
+    params: tuple[str, ...] = ()
+    body: tuple[str, ...] = ()
+
+
+DIRECT_CALLS = (
+    Call("GET", _MAIL + "messages", ("q", "maxResults")),
+    Call("GET", _MAIL + "messages/" + _ID, ("format", "metadataHeaders")),
+    Call("GET", _MAIL + f"messages/{_ID}/attachments/[A-Za-z0-9_-]+"),
+    Call("GET", _MAIL + "threads/" + _ID, ("format",)),
+    Call("GET", _MAIL + "labels"),
+    Call("GET", _MAIL + "drafts/" + _ID, ("format", "metadataHeaders")),
+    Call("POST", _MAIL + "drafts", body=("message",)),
+    Call("POST", _MAIL + "drafts/send", body=("id",)),
+    Call("POST", _MAIL + "messages/send", body=("raw", "threadId")),
+    Call("GET", "/calendar/v3/users/me/calendarList", ("maxResults", "pageToken")),
+    Call("GET", _EVENTS, ("timeMin", "timeMax", "singleEvents", "orderBy", "maxResults")),
+    Call("GET", _EVENT),
+    Call("POST", _EVENTS, ("sendUpdates",), _EVENT_FIELDS),
+    Call("PATCH", _EVENT, ("sendUpdates",), _EVENT_FIELDS + ("attendeesOmitted",)),
+    Call("DELETE", _EVENT, ("sendUpdates",)),
+)
+_QUERY_VALUE_RE = re.compile(r"(?:[A-Za-z0-9._~+:-]|%[A-Fa-f0-9]{2})*")
 
 MAX_TARGET = 8192
 MAX_HEAD = 32 * 1024
@@ -151,6 +191,37 @@ def check_call(method: str, target: str) -> tuple[str, str, str]:
     if method not in FAMILY_METHODS[family]:
         raise TargetRefused(f"{method} is not served for the {family} family")
     return family, path, query
+
+
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate field")
+    return fields
+
+
+def check_direct_call(method: str, target: str, body: bytes) -> None:
+    """Raise TargetRefused unless this is one of DIRECT_CALLS. The messages never repeat a query or a body."""
+    path, _, query = target.partition("?")
+    call = next((c for c in DIRECT_CALLS if c.method == method and re.fullmatch(c.path, path)), None)
+    if call is None:
+        raise TargetRefused("this Google call is not one Mailroom makes")
+    for pair in query.split("&") if query else ():
+        key, eq, value = pair.partition("=")
+        if not eq or key not in call.params or not _QUERY_VALUE_RE.fullmatch(value):
+            raise TargetRefused("unsupported query parameter for this Google call")
+    if not call.body:
+        if body:
+            raise TargetRefused("this Google call takes no body")
+        return
+    if len(body) > DIRECT_BODY_CAP:
+        raise TargetRefused("body over the size limit of this Google call")
+    try:
+        fields = json.loads(body, object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError):
+        fields = None
+    if not isinstance(fields, dict) or not fields.keys() <= set(call.body):
+        raise TargetRefused("unsupported body for this Google call")
 
 
 def check_frontend_call(method: str, target: str) -> tuple[str, str, str]:
