@@ -11,7 +11,8 @@ SO_PEERCRED). The door sends Google API requests it cannot authenticate itself:
 and the adapter answers with Google's status, content-type and body. Everything credential-shaped
 stays here: the OAuth client and each account's refresh token are read from the systemd
 credentials directory (:class:`~mabus_mailroom.tokenstore.CredentialsDirStore`, files
-``mailroom-client`` and ``mailroom-account-<alias>``), access tokens are refreshed in memory and
+``mailroom-client`` and ``mailroom-account-<alias>``, or one ``authorized_user`` file per account
+under the second name, which brings its own client), access tokens are refreshed in memory and
 attached as ``Authorization: Bearer ...``, and the refresh itself is a POST to the token family
 through the mabus gate — the adapter opens no network connection of its own, only the gate's Unix
 socket, authenticated with its signed run token (refreshed through the mint's refresh socket,
@@ -55,6 +56,11 @@ RUN_TOKEN_MARGIN = 120.0        # refresh this close to expiry
 REFRESH_POLL = 30.0             # the background refresher's tick
 REFRESH_BACKOFF = (30.0, 60.0, 120.0, 300.0)
 GATE_TIMEOUT = httpx.Timeout(120.0, connect=10.0)
+
+
+# One authorized_user file: what it must hold, and the keys that tell it from a file with only a refresh token.
+LOGIN_FIELDS = ("client_id", "client_secret", "refresh_token")
+OWN_CLIENT_KEYS = {"type", "client_id", "client_secret"}
 
 
 class AdapterError(Exception):
@@ -268,14 +274,15 @@ class GoogleAuthApp:
 
     @classmethod
     def open(cls, config: Config, store: TokenStore, gate: GateClient) -> "GoogleAuthApp":
-        """Read the sealed credentials (client + one file per alias) and build the token caches."""
+        """Read the sealed credentials and build the token caches.
+
+        An account's file holds its refresh token and uses the shared client, or it is a whole ``authorized_user``
+        login with its own client. An incomplete login is refused, never completed from the shared client.
+        """
         try:
             client_data = store.get(CLIENT_KEY)
         except StoreError as exc:
             raise AdapterError(f"cannot read the OAuth client credential: {exc}") from exc
-        if not client_data:
-            raise AdapterError("no OAuth client credential sealed (mailroom-client); "
-                               "run export-credential client and seal it for this service")
         if not config.accounts:
             raise AdapterError("no accounts configured; the adapter serves nothing")
         oauth_http = httpx.AsyncClient(transport=TokenUrlTransport(gate), timeout=GATE_TIMEOUT,
@@ -289,10 +296,21 @@ class GoogleAuthApp:
                 log.warning("account %s: credentials unreadable: %s", alias, exc)
                 unavailable[alias] = f"credentials unreadable ({str(exc)[:150]})"
                 continue
-            if not secret or not secret.get("refresh_token"):
-                log.warning("account %s has no sealed refresh token; its calls will be refused", alias)
-                unavailable[alias] = "no sealed refresh token"
+            own = {k: secret.get(k) for k in LOGIN_FIELDS} if secret and secret.keys() & OWN_CLIENT_KEYS else None
+            missing = [k for k, v in (own or {}).items() if not v or not isinstance(v, str)]
+            if missing:
+                problem = f"the authorized_user file has no {', '.join(missing)}"
+            elif not secret or not secret.get("refresh_token"):
+                problem = "no sealed refresh token"
+            elif not own and not client_data:
+                problem = "no OAuth client credential sealed (mailroom-client)"
+            else:
+                problem = None
+            if problem:
+                log.warning("account %s: %s; its calls will be refused", alias, problem)
+                unavailable[alias] = problem
                 continue
+            client = OAuthClient(own["client_id"], own["client_secret"]) if own else OAuthClient(**client_data)
 
             def on_rotate(new_rt: str, _alias=alias, _secret=secret) -> None:
                 # Read-only store: the rotation cannot be saved, so this raises out to
@@ -300,8 +318,10 @@ class GoogleAuthApp:
                 # the new token keeps working in memory. No secret is ever written to a file.
                 store.set(account_key(_alias), {**_secret, "refresh_token": new_rt})
 
-            caches[alias] = AccessTokenCache(oauth_http, OAuthClient(**client_data),
-                                             secret["refresh_token"], on_rotate)
+            caches[alias] = AccessTokenCache(oauth_http, client, secret["refresh_token"], on_rotate)
+        if not client_data and not caches:
+            raise AdapterError("no OAuth client credential sealed (mailroom-client) and no complete authorized_user "
+                               "file; run export-credential client and seal it for this service")
         return cls(config, gate, caches, unavailable, oauth_http)
 
     async def aclose(self) -> None:

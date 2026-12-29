@@ -330,7 +330,9 @@ Unix socket (default `/run/mabus-google-auth/api.sock`, mode 0660), one caller â
 uid, checked with `SO_PEERCRED` (`--frontend-uid`, default `mabus-mailroom-door`). It reads
 the OAuth client and each account's refresh token from `$CREDENTIALS_DIRECTORY`
 (`mailroom-client`, `mailroom-account-<alias>`, the same sealed files `export-credential`
-prints), refreshes access tokens in memory, and forwards each of the door's Google calls as
+prints; an account's file may also be one `authorized_user` JSON with its own `client_id`,
+`client_secret` and `refresh_token`, and `mailroom-client` is only needed for the other
+accounts), refreshes access tokens in memory, and forwards each of the door's Google calls as
 `/google-api<google path>` to a gate (`--gate-socket`, default `/run/mabus-gate/api.sock`),
 authenticating with a signed run token from `--token-file` (default
 `$CREDENTIALS_DIRECTORY/run-token`) that it keeps refreshing (`--refresh-socket`). The door

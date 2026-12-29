@@ -328,6 +328,57 @@ async def test_no_token_ever_comes_back(tmp_path):
         await gate.aclose()
 
 
+def authorized_user(tmp_path, alias, **changes):
+    """Replace one account's file by a whole authorized_user login; a change to None leaves the field out."""
+    login = {'type': 'authorized_user', 'client_id': f'cid-{alias}', 'client_secret': f'csecret-{alias}',
+             'refresh_token': f'rt-{alias}', **changes}
+    (tmp_path / 'creds' / f'mailroom-account-{alias}').write_text(
+        json.dumps({k: v for k, v in login.items() if v is not None}))
+
+
+@pytest.mark.parametrize('shared_client', [True, False])
+async def test_adapter_takes_an_authorized_user_file(tmp_path, shared_client):
+    """Its own client is used for it; an account in the two-file form still uses the shared one."""
+    fg = FakeGate(access={'rt-home': 'at-home', 'rt-other': 'at-other'})
+    store = seal(tmp_path, client=shared_client)
+    authorized_user(tmp_path, 'home')
+    gate = ga.GateClient(httpx.MockTransport(fg.handler), ga.RunTokenSource(RUN_TOKEN, None))
+    app = ga.GoogleAuthApp.open(config(), store, gate)
+    try:
+        status = {a: (await app.handle('GET', '/gmail/v1/users/me/labels', [('x-mailroom-alias', a)], b''))[0]
+                  for a in ('home', 'other')}
+        forms = [dict(parse_qsl(c['body'].decode())) for c in fg.token_calls()]
+        clients = {f['refresh_token']: (f['client_id'], f['client_secret']) for f in forms}
+        assert status == {'home': 200, 'other': 200 if shared_client else 503}
+        assert clients == {'rt-home': ('cid-home', 'csecret-home'),
+                           **({'rt-other': ('cid-1', 'csecret-1')} if shared_client else {})}
+    finally:
+        await app.aclose()
+        await gate.aclose()
+
+
+@pytest.mark.parametrize('field', ['client_id', 'client_secret', 'refresh_token'])
+@pytest.mark.parametrize('value', [None, '', 7])
+async def test_adapter_refuses_an_incomplete_authorized_user_file(tmp_path, field, value):
+    """The shared client is there, but never fills the gap, and the other account keeps working."""
+    fg = FakeGate(access={'rt-other': 'at-other'})
+    store = seal(tmp_path)
+    authorized_user(tmp_path, 'home', **{field: value})
+    gate = ga.GateClient(httpx.MockTransport(fg.handler), ga.RunTokenSource(RUN_TOKEN, None))
+    app = ga.GoogleAuthApp.open(config(), store, gate)
+    try:
+        status, _, body = await app.handle('GET', '/gmail/v1/users/me/labels', [('x-mailroom-alias', 'home')], b'')
+        assert status == 503 and fg.calls == []
+        message = json.loads(body)['error']['message']
+        assert message.endswith(f'the authorized_user file has no {field}')
+        assert not any(v in message for v in ('cid-', 'csecret-', 'rt-'))
+        status, _, _ = await app.handle('GET', '/gmail/v1/users/me/labels', [('x-mailroom-alias', 'other')], b'')
+        assert status == 200
+    finally:
+        await app.aclose()
+        await gate.aclose()
+
+
 async def test_adapter_startup_guards(tmp_path):
     gate = ga.GateClient(httpx.MockTransport(FakeGate().handler), ga.RunTokenSource(RUN_TOKEN, None))
     # no OAuth client sealed
